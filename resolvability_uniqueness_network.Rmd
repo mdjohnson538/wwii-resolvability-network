@@ -1,0 +1,498 @@
+---
+title: "Network-Based Analysis of Identification Potential in WWII Unidentified Remains"
+subtitle: "ISQA 8750 Course Project — University of Nebraska at Omaha, Department of Information Systems and Quantitative Analysis"
+author: "Mark Johnson"
+date: "`r format(Sys.time(), '%B %d, %Y at %H:%M')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+    code_folding: show
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    highlight: tango
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 7,
+  fig.height = 4,
+  fig.align = "center",
+  cache = FALSE
+)
+library(tidyverse)
+```
+
+# Introduction
+
+The Defense POW/MIA Accounting Agency (DPAA) faces ~8,500 unidentified WWII remains and must prioritize cases for forensic identification. This document presents a network-based method that adds **Profile Uniqueness** alongside the existing **Evidence Completeness** score. The goal is to surface cases that are both well-documented *and* have distinctive forensic profiles that whittle down the candidate pool. The analysis below walks through each step and interprets the results.
+
+---
+
+## Brief Literature Context
+
+**Network analysis** has been used across domains to model similarity, affinity, and uniqueness. Social networks, citation networks, and biological networks differ in what nodes and edges represent, but share graph-theoretic tools: degree, centrality, and community structure. **Similarity networks** — where nodes are entities and edges indicate shared attributes — have been applied to measure profile distinctiveness: low-degree nodes are "unique" in that few others match them (e.g., in recommender systems, forensic matching, and record linkage). The idea that *uniqueness* can be quantified via neighborhood structure in a similarity graph is well established.
+
+**Resolvability** in the DPAA context refers to the likelihood that a case can be identified given available evidence. Prior work focuses on **evidence completeness** — how much biological information is present (skeleton %, dental, antemortem, etc.) — captured in composite scores such as the Desktop Guide. Less attention has been paid to **profile distinctiveness**: a case with abundant evidence may still be hard to identify if many missing persons share that profile.
+
+**This project sits at the intersection.** We use a similarity network (forensic attributes as edges) to derive a uniqueness score, then combine it with the existing completeness score into a resolvability rating. The network formalizes the intuition that distinctive profiles whittle down the candidate pool.
+
+---
+
+**Core idea:** Resolvability = Evidence Completeness + Profile Uniqueness
+
+| Dimension | What it measures |
+|-----------|------------------|
+| **Evidence Completeness** | How much biological evidence is present (existing Score) |
+| **Profile Uniqueness** | How distinctive the profile is — fewer similar cases = smaller candidate pool |
+
+**Data source:** `Resolvability data wwii-Sachin .csv` — one row per X-file (unidentified remains).
+
+**Interactive network:** Run `Rscript build_network_viz.R` to generate **`network_interactive.html`** (embeds comparable-case metrics and a sparse edge snapshot). The page loads with roughly 400 sampled cases—lower the node count if the diagram feels slow—then use the sidebar filters (uniqueness percentile range, minimum completeness, and number of cases). Hover the pointer over a circle to see **Case ID** in the header. Same thresholds and completeness/uniqueness logic as elsewhere in this report.
+
+---
+
+# Step 1: Load Data
+
+We load the resolvability dataset. Each row represents one set of unidentified remains (an X-file).
+
+```{r load-data}
+resolv <- read.csv("Resolvability data wwii-Sachin .csv", stringsAsFactors = FALSE)
+```
+
+**Data overview:**
+
+```{r data-overview}
+cat("Records:", nrow(resolv), "\n")
+cat("Variables:", ncol(resolv), "\n")
+```
+
+```{r data-preview, results='asis'}
+knitr::kable(head(resolv %>% select(ID, Name, Score, Incident.Type, Stature.Min, Stature.Max, Teeth, Antemortem)), 
+             caption = "First 6 rows (key variables)")
+```
+
+**Interpretation:** ~8,500 X-files with 216 variables. Many have missing or UTD (Unable to Determine) for key forensic fields — completeness varies widely.
+
+**Visual: Distribution of existing Resolvability Score (Completeness)**
+
+The existing Score is a composite from the Desktop Guide (skeleton %, dental, antemortem, etc.). Higher = more evidence present.
+
+```{r score-dist}
+resolv$Score_num <- as.numeric(as.character(resolv$Score))
+ggplot(resolv %>% filter(!is.na(Score_num)), aes(x = Score_num)) +
+  geom_histogram(bins = 30, fill = "steelblue", alpha = 0.8, color = "white") +
+  labs(x = "Resolvability Score (Completeness)", y = "Count",
+       title = "Distribution of Existing Completeness Score") +
+  theme_minimal()
+```
+
+**Interpretation:** Right-skewed distribution. Most cases have low-to-mid completeness; a long tail has higher scores (more evidence). Scores below 0 occur because the Desktop Guide subtracts penalties for Burn and Mangled.
+
+---
+
+# Step 2: Prepare Forensic Features
+
+We prepare features that exist in both postmortem remains and antemortem records (service dental, medical, enlistment). These are used to build the similarity network.
+
+## Features for Similarity (Network Edges)
+
+| Feature | Logic | Why it matters |
+|---------|-------|----------------|
+| **Stature** | Continuous: `max(0, 1 − \|diff\|/2)` | Tighter than before: partial height matches count for less |
+| **Antemortem** | Healed fractures; match on Area 1; rarity-weighted | Floor + cap on rarity so common-area matches contribute little |
+| **Age** | Continuous: `max(0, 1 − \|diff\|/4)` | Slightly tighter than the prior five-year decay |
+| **Ancestry** | Same value (excl. Unknown); rarity-weighted | Non-White rarer in WWII cohort |
+| **Hair Color** | Same value (excl. Unknown); rarity-weighted | Red, Blonde rarer than Brown/Black |
+
+```{r tier1}
+# Stature
+resolv$Stature.Min <- as.numeric(as.character(resolv$Stature.Min))
+resolv$Stature.Max <- as.numeric(as.character(resolv$Stature.Max))
+resolv$stature_mid <- rowMeans(cbind(resolv$Stature.Min, resolv$Stature.Max), na.rm = TRUE)
+
+# Antemortem (healed only)
+resolv$Antemortem_num <- suppressWarnings(as.numeric(as.character(resolv$Antemortem)))
+resolv$Antemortem_num[resolv$Antemortem == "UTD"] <- NA
+resolv$ante_area1 <- trimws(as.character(resolv$Ante.Area.1))
+resolv$ante_area1[resolv$ante_area1 %in% c("", NA)] <- "None"
+resolv$has_antemortem <- resolv$Antemortem_num >= 1
+
+resolv$Teeth_num <- suppressWarnings(as.numeric(as.character(resolv$Teeth)))
+resolv$Teeth_num[resolv$Teeth_num > 5 | resolv$Teeth_num < 0] <- NA
+```
+
+```{r tier2}
+# Age
+resolv$Age.Min <- as.numeric(as.character(resolv$Age.Min))
+resolv$Age.Max <- as.numeric(as.character(resolv$Age.Max))
+resolv$age_mid <- rowMeans(cbind(resolv$Age.Min, resolv$Age.Max), na.rm = TRUE)
+
+# Ancestry
+resolv$ancestry_clean <- ifelse(resolv$Ancestry %in% c("", "UTD", NA, "-"), "Unknown",
+                                tolower(trimws(as.character(resolv$Ancestry))))
+
+# Hair Color
+resolv$hair_clean <- ifelse(resolv$Hair.Color %in% c("", "UTD", NA), "Unknown",
+                            tolower(trimws(as.character(resolv$Hair.Color))))
+```
+
+**Visual: Feature completeness**
+
+```{r feature-completeness}
+completeness <- data.frame(
+  Feature = c("Stature", "Age", "Ancestry", "Teeth", "Antemortem", "Hair Color"),
+  Pct_Complete = c(
+    mean(!is.na(resolv$stature_mid)) * 100,
+    mean(!is.na(resolv$age_mid)) * 100,
+    mean(resolv$ancestry_clean != "Unknown") * 100,
+    mean(!is.na(resolv$Teeth_num)) * 100,
+    sum(resolv$has_antemortem, na.rm = TRUE) / nrow(resolv) * 100,
+    mean(resolv$hair_clean != "Unknown") * 100
+  )
+)
+ggplot(completeness, aes(x = reorder(Feature, Pct_Complete), y = Pct_Complete, fill = Pct_Complete)) +
+  geom_col() + coord_flip() +
+  scale_fill_gradient(low = "#440154", high = "#fde725") +
+  labs(x = "", y = "% Present", title = "Forensic Feature Completeness") +
+  theme_minimal() + theme(legend.position = "none")
+```
+
+**Interpretation:** Stature and Teeth are most complete (~70%, ~65%). The network uses Stature, Antemortem+Area, Age, Ancestry, and Hair Color.
+
+---
+
+# Step 3: Build Similarity Network
+
+## Network Structure Explained
+
+We build a single, global similarity network across all cases. Every case is compared to every other case on forensic attributes.
+
+| Element | Definition | In our network |
+|---------|------------|----------------|
+| **Nodes** | Entities in the network | Each node = one X-file (unidentified remains case). Node count = all ~8,500 cases. |
+| **Edges** | Connections between nodes | An edge connects two cases whose **weighted similarity** ≥ 1.95 (stricter overlap than older 1.5). Edges represent *potential matches* — cases that would be compared during identification. |
+| **Edge weight** | Strength of similarity | Sum of feature contributions (0–1 each): continuous similarity for Stature/Age; rarity-weighted for Antemortem area, Ancestry, Hair. Rare traits contribute more when they match. |
+| **Degree** | Number of edges per node | Degree = number of similar neighbors. **Low degree** = few similar cases = distinctive profile. |
+| **Weighted degree** | Sum of edge weights | Stronger edges = more similar. Used for uniqueness. |
+| **Uniqueness** | Node-level metric | 1 / (1 + √weighted_degree). Softer curve — high-degree cases retain more uniqueness. Ranges from 1 (no matches) to near 0 (many strong similar neighbors). |
+
+**Type of network:** This is a **similarity network** (sometimes called an *affinity* or *proximity* network). It is **not** a social network or citation network — edges indicate forensic profile overlap, not communication or reference. We build one network across all cases; uniqueness is measured against the full pool.
+
+Similarity only counts when both cases have non-missing values for that feature.
+
+---
+
+We build a network where:
+
+- **Nodes** = cases (X-files)
+- **Edges** = weighted similarity ≥ **1.95** (continuous Stature/Age + rarity‑squashed Ante/Ancestry/Hair)
+- **Uniqueness** = 1 / (1 + √weighted_degree) — low weighted degree = distinctive profile
+
+```{r build-network-fn}
+# Sparser graph: higher edge bar, tighter stature/age decay, categorical rarity floor + cap
+EDGE_THRESHOLD   <- 1.95
+STATURE_INCH_DIV <- 2
+AGE_YEAR_DIV     <- 4
+MIN_CAT_RARITY   <- 0.15
+CAT_CONTRIB_CAP  <- 0.70
+
+build_network <- function(df) {
+  n <- nrow(df)
+  if (n < 2) return(list(degree = rep(0, n), uniqueness = rep(1, n), weighted_degree = rep(0, n)))
+
+  ante_areas <- df$ante_area1[df$has_antemortem & df$ante_area1 != "None"]
+  p_ante <- table(ante_areas) / max(1, length(ante_areas))
+  rarity_ante <- setNames(1 - as.numeric(p_ante[names(p_ante)]), names(p_ante))
+  rarity_ante["None"] <- 0
+
+  anc_known <- df$ancestry_clean[tolower(df$ancestry_clean) != "unknown"]
+  p_anc <- table(anc_known) / max(1, length(anc_known))
+  rarity_anc <- setNames(1 - as.numeric(p_anc[names(p_anc)]), names(p_anc))
+
+  hair_known <- df$hair_clean[tolower(df$hair_clean) != "unknown"]
+  p_hair <- table(hair_known) / max(1, length(hair_known))
+  rarity_hair <- setNames(1 - as.numeric(p_hair[names(p_hair)]), names(p_hair))
+
+  cat_weight <- function(r) {
+    r <- ifelse(is.na(r), 0.5, as.numeric(r))
+    ifelse(r < MIN_CAT_RARITY, 0, pmin(r, CAT_CONTRIB_CAP))
+  }
+
+  sm <- outer(df$stature_mid, df$stature_mid, function(a, b) {
+    ok <- !is.na(a) & !is.na(b)
+    ifelse(ok, pmax(0, 1 - abs(a - b) / STATURE_INCH_DIV), 0)
+  })
+
+  ante_contrib <- outer(seq_len(n), seq_len(n), function(i, j) {
+    both_have <- df$has_antemortem[i] & df$has_antemortem[j]
+    area_match <- (df$ante_area1[i] == df$ante_area1[j]) & (df$ante_area1[i] != "None")
+    match <- both_have & area_match
+    r <- rarity_ante[as.character(df$ante_area1[i])]
+    ifelse(match, cat_weight(r), 0)
+  })
+  ante_contrib[is.na(ante_contrib)] <- 0
+
+  am <- outer(df$age_mid, df$age_mid, function(a, b) {
+    ok <- !is.na(a) & !is.na(b)
+    ifelse(ok, pmax(0, 1 - abs(a - b) / AGE_YEAR_DIV), 0)
+  })
+
+  ancm <- outer(seq_len(n), seq_len(n), function(i, j) {
+    a <- df$ancestry_clean[i]; b <- df$ancestry_clean[j]
+    match <- (a == b) & (tolower(a) != "unknown")
+    r <- rarity_anc[as.character(a)]
+    ifelse(match, cat_weight(r), 0)
+  })
+  ancm[is.na(ancm)] <- 0
+
+  hairm <- outer(seq_len(n), seq_len(n), function(i, j) {
+    a <- df$hair_clean[i]; b <- df$hair_clean[j]
+    match <- (a == b) & (tolower(a) != "unknown")
+    r <- rarity_hair[as.character(a)]
+    ifelse(match, cat_weight(r), 0)
+  })
+  hairm[is.na(hairm)] <- 0
+
+  sim_weight <- sm + ante_contrib + am + ancm + hairm
+  diag(sim_weight) <- 0
+  adj <- (sim_weight >= EDGE_THRESHOLD) * 1
+  weight_on_edges <- adj * sim_weight
+  weighted_deg <- rowSums(weight_on_edges)
+  deg <- rowSums(adj)
+  uniqueness <- 1 / (1 + sqrt(weighted_deg))
+  list(degree = deg, uniqueness = uniqueness, weighted_degree = weighted_deg, adj = adj, sim_weight = sim_weight)
+}
+```
+
+**Apply network and comparability:**
+
+```{r apply-network}
+net <- build_network(resolv)
+resolv$degree <- net$degree
+resolv$weighted_degree <- net$weighted_degree
+resolv$uniqueness_score <- net$uniqueness
+
+resolv$has_stature <- !is.na(resolv$stature_mid)
+resolv$has_age <- !is.na(resolv$age_mid)
+resolv$has_ancestry <- resolv$ancestry_clean != "Unknown"
+resolv$has_hair <- resolv$hair_clean != "Unknown"
+resolv$has_ante <- resolv$has_antemortem & resolv$ante_area1 != "None"
+resolv$n_sim_features <- resolv$has_stature + resolv$has_age + resolv$has_ancestry + resolv$has_hair + resolv$has_ante
+resolv$comparable <- resolv$n_sim_features >= 3
+resolv$uniqueness_score[!resolv$comparable] <- NA
+```
+
+**Visual: Degree distribution (comparable cases)**
+
+Degree = number of similar neighbors among the 1,972 comparable cases.
+
+```{r degree-dist}
+ggplot(resolv %>% filter(comparable), aes(x = degree)) +
+  geom_histogram(bins = 40, fill = "darkgreen", alpha = 0.7, color = "white") +
+  labs(x = "Degree", y = "Count",
+       title = "Distribution of Network Degree (1,972 comparable cases)") +
+  theme_minimal()
+```
+
+**Interpretation:** Most cases have hundreds of similar neighbors (high degree); fewer have low degree. Low degree = distinctive profile within the comparable pool.
+
+---
+
+## Network Visualization
+
+Cases with ≥ 3 of the 5 similarity features (Stature, Antemortem+Area, Age, Ancestry, Hair) are **comparable**. The network connects comparable cases whose profiles are similar enough (**weighted similarity ≥ 1.95** under current sparsity settings) to form an edge. We provide a **standalone interactive HTML** that you open separately.
+
+### How to Get the Interactive Network
+
+1. **Run the standalone script** (in R or RStudio):
+   ```r
+   source("build_network_viz.R")
+   ```
+   This builds an interactive similarity network (500-node sample for performance) and saves `network_interactive.html`.
+
+2. **Open the HTML file** in your browser (double-click or File → Open). You can zoom, pan, and hover over nodes.
+
+**Visual encoding:** In the static preview below and in `network_interactive.html`, node hue maps **percentile rank of global uniqueness among comparable cases** along a sequential palette (reds/golds through violet → blue), not bare raw uniqueness on two endpoint colors alone.
+
+### Static Preview (comparable cases)
+
+```{r network-static-preview, fig.width=10, fig.height=8}
+sub_preview <- resolv %>% filter(comparable)
+n_comp_total <- nrow(sub_preview)
+if (n_comp_total > 500) {
+  set.seed(42)
+  sub_preview <- sub_preview[sample.int(n_comp_total, 500), ]
+}
+n_p <- nrow(sub_preview)
+
+if (n_p >= 2 && requireNamespace("igraph", quietly = TRUE)) {
+  net_preview <- build_network(sub_preview)
+  adj_p <- net_preview$adj
+  sim_p <- net_preview$sim_weight
+
+  g_p <- igraph::graph_from_adjacency_matrix(adj_p, mode = "undirected")
+  set.seed(42)
+  lay_p <- igraph::layout_with_fr(g_p)
+
+  edge_p <- which(adj_p > 0, arr.ind = TRUE)
+  edge_p <- edge_p[edge_p[, 1] < edge_p[, 2], , drop = FALSE]
+  ew_p <- if (nrow(edge_p) > 0) apply(edge_p, 1, function(e) sim_p[e[1], e[2]]) else numeric(0)
+  u_global_preview <- sub_preview$uniqueness_score
+
+  univ_comp <- dplyr::pull(dplyr::filter(resolv, comparable), uniqueness_score)
+  e_plot <- stats::ecdf(univ_comp[is.finite(univ_comp)])
+  u_pct <- e_plot(u_global_preview)
+
+  edges_gg <- if (length(ew_p) > 0) data.frame(x = lay_p[edge_p[, 1], 1], y = lay_p[edge_p[, 1], 2],
+                         xend = lay_p[edge_p[, 2], 1], yend = lay_p[edge_p[, 2], 2], weight = ew_p) else data.frame(x = numeric(0), y = numeric(0), xend = numeric(0), yend = numeric(0), weight = numeric(0))
+  nodes_gg <- data.frame(x = lay_p[, 1], y = lay_p[, 2], u_pct = u_pct)
+
+  p <- ggplot() +
+    geom_point(data = nodes_gg, aes(x = x, y = y, color = u_pct), size = 4, alpha = 0.9, shape = 16) +
+    scale_colour_gradientn(
+      name = "Percentile\n(global uniqueness)",
+      limits = c(0, 1),
+      breaks = seq(0, 1, by = 0.25),
+      labels = scales::percent_format(accuracy = 1),
+      colours = c("#A50026", "#F46D43", "#FEE090", "#9E77CF", "#313695"),
+      guide = guide_colorbar(barwidth = 0.85)
+    ) +
+    labs(title = paste0("Network of Comparable Cases (", n_p, " of ", n_comp_total, " shown) — run build_network_viz.R for interactive HTML"),
+         subtitle = "Node color = global uniqueness percentile among comparable cases") +
+    theme_void() +
+    theme(plot.title = element_text(hjust = 0.5, face = "bold"),
+          plot.subtitle = element_text(hjust = 0.5, color = "gray40"),
+          legend.position = "right")
+  if (nrow(edges_gg) > 0) {
+    p <- p + geom_segment(data = edges_gg, aes(x = x, y = y, xend = xend, yend = yend),
+                 color = "gray75", alpha = 0.5, linewidth = 0.3)
+  }
+  print(p)
+}
+```
+
+**Interpretation:** Each node is a comparable case; edges connect pairs in this induced subgraph that meet the similarity threshold. Color encodes the global percentile of uniqueness among comparable cases along a sequential ramp (reds/golds→violet→blue), so mid-spectrum hues appear where percentile is intermediate; raw uniqueness values stay strongly skewed (see histogram below). Dense cores skew low percentile; sparse fringe skews high percentile.
+
+---
+
+# Step 4: Uniqueness Score
+
+**Formula:** Uniqueness = 1 / (1 + √weighted_degree), for cases with ≥ 3 similarity features (comparable). Softer curve than linear — high-degree cases retain more uniqueness. Non-comparable cases get NA.
+
+```{r uniqueness-dist}
+ggplot(resolv %>% filter(comparable), aes(x = uniqueness_score)) +
+  geom_histogram(bins = 40, fill = "purple", alpha = 0.7, color = "white") +
+  labs(x = "Uniqueness Score", y = "Count",
+       title = "Distribution of Profile Uniqueness (1,972 comparable cases)") +
+  theme_minimal()
+```
+
+**Interpretation:** Uniqueness = 0 means many similar neighbors; 1 means none. Most comparable cases have uniqueness near 0 — their profiles overlap with many others. A smaller number have uniqueness near 1 (distinctive profiles).
+
+---
+
+# Step 5: Resolvability Score (Combined)
+
+**Resolvability Score = 0.6 × Completeness + 0.4 × Uniqueness** — computed only for comparable cases (≥ 3 similarity features). Non-comparable cases use completeness only and are excluded from the visualizations below.
+
+```{r improved-score}
+score_min <- -5
+score_max <- 21
+resolv$score_norm <- (resolv$Score_num - score_min) / (score_max - score_min)
+resolv$score_norm <- pmin(pmax(resolv$score_norm, 0, na.rm = TRUE), 1)
+resolv$score_norm[is.na(resolv$score_norm)] <- 0.5
+
+resolv$improved_score <- ifelse(resolv$comparable,
+  0.6 * resolv$score_norm + 0.4 * resolv$uniqueness_score,
+  resolv$score_norm)
+```
+
+**Visual: Completeness vs Uniqueness (comparable cases)**
+
+Each point is one comparable case. **Point color = Resolvability Score = 0.6×Completeness + 0.4×Uniqueness** — the weighted mix of both components. Top-right = ideal (prioritize); bottom-right = well-documented but common profile.
+
+```{r scatter, fig.width=8, fig.height=6}
+valid <- resolv %>% filter(comparable, !is.na(Score_num), !is.na(uniqueness_score))
+med_x <- median(valid$score_norm)
+med_y <- median(valid$uniqueness_score)
+ggplot(valid, aes(x = score_norm, y = uniqueness_score, color = improved_score)) +
+  geom_hline(yintercept = med_y, linetype = "dashed", color = "gray60", linewidth = 0.3) +
+  geom_vline(xintercept = med_x, linetype = "dashed", color = "gray60", linewidth = 0.3) +
+  geom_point(alpha = 0.6, size = 2, position = position_jitter(width = 0.02, height = 0.02, seed = 42)) +
+  scale_color_gradient(low = "#2c7bb6", high = "#d7191c", name = "Resolvability\n(0.6×Comp + 0.4×Uniq)", limits = c(0, 1)) +
+  annotate("text", x = 0.92, y = 0.95, label = "Ideal\n(prioritize)", size = 3.5, color = "gray30", fontface = "bold") +
+  annotate("text", x = 0.92, y = 0.05, label = "Common profile\n(well-documented)", size = 3, color = "gray40") +
+  annotate("text", x = 0.08, y = 0.95, label = "Distinctive\nbut sparse", size = 3, color = "gray40") +
+  annotate("text", x = 0.08, y = 0.05, label = "Low evidence", size = 3, color = "gray40") +
+  labs(x = "Completeness (normalized)", y = "Uniqueness Score",
+       title = "Completeness vs Uniqueness (1,972 comparable cases)",
+       subtitle = "Color = Resolvability = 0.6×Completeness + 0.4×Uniqueness (weighted mix of both). Dashed lines = medians. Points jittered to reduce overlap.") +
+  theme_minimal() +
+  theme(plot.subtitle = element_text(color = "gray40", size = 9))
+```
+
+**Interpretation:** Completeness and uniqueness are largely independent. Top-right quadrant (high both) = strongest prioritization candidates. Bottom-right = lots of evidence but many similar cases. Color intensity shows the combined resolvability.
+
+**Visual: Resolvability Score distribution (comparable cases only)**
+
+```{r improved-dist}
+ggplot(resolv %>% filter(comparable), aes(x = improved_score)) +
+  geom_histogram(bins = 40, fill = "darkorange", alpha = 0.7, color = "white") +
+  labs(x = "Resolvability Score", y = "Count",
+       title = "Distribution of Resolvability Score (1,972 comparable cases)") +
+  theme_minimal()
+```
+
+**Interpretation:** Among comparable cases, the combined score blends completeness and uniqueness. Cases in the right tail have both strong evidence and distinctive profiles — these are prioritization candidates.
+
+**Correlations (comparable cases):**
+
+```{r correlations}
+cat("Correlation (Uniqueness vs Completeness):", round(cor(valid$Score_num, valid$uniqueness_score, use = "complete.obs"), 3), "\n")
+cat("Correlation (Resolvability vs Completeness):", round(cor(valid$Score_num, valid$improved_score, use = "complete.obs"), 3), "\n")
+```
+
+**Interpretation:** Low correlation between completeness and uniqueness confirms they capture different dimensions. The combined score weights completeness (0.6) more than uniqueness (0.4).
+
+---
+
+# Step 6: Output and Top Cases
+
+**Save output:**
+
+```{r save-output}
+out <- resolv %>% select(ID, Name, Serial.Number, X.file.Status, Score, degree, weighted_degree, comparable, uniqueness_score, improved_score,
+                         Incident.Type, Place.of.Death, Place.of.Recovery, Final.Cemetery.Name)
+write.csv(out, "resolvability_with_uniqueness.csv", row.names = FALSE)
+cat("Saved: resolvability_with_uniqueness.csv\n")
+```
+
+**Top 10 by Resolvability Score:**
+
+```{r top10}
+top <- resolv %>% filter(comparable) %>% arrange(desc(improved_score)) %>%
+  select(ID, Name, Score, uniqueness_score, improved_score, Incident.Type) %>% head(10)
+knitr::kable(top, caption = "Top 10 Cases by Resolvability Score")
+```
+
+**Interpretation:** Top cases combine strong completeness with high uniqueness. These are strong candidates for forensic prioritization.
+
+---
+
+# Summary
+
+| Output | Description |
+|--------|-------------|
+| **Score** | Existing Completeness (Desktop Guide composite) |
+| **uniqueness_score** | Profile Uniqueness (whittles down candidate pool) |
+| **improved_score** | 0.6×Completeness + 0.4×Uniqueness (combined resolvability) |
+
+Cases with both high evidence completeness and distinctive profiles (few similar neighbors) receive the highest resolvability scores. Output: `resolvability_with_uniqueness.csv`.

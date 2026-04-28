@@ -1,0 +1,22 @@
+# Data files (place locally; never commit real rows)
+*.csv
+
+# Generated outputs (rebuild with R scripts)
+network_interactive.html
+resolvability_with_uniqueness.csv
+resolvability_uniqueness_network.html
+resolvability_paper.html
+resolvability_paper.docx
+
+# R / IDE
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+*.log
+*.tex
+rsconnect/
+
+# OS
+.DS_Store
+Thumbs.db
