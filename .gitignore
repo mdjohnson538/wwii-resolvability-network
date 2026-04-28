@@ -15,6 +15,7 @@ resolvability_paper.docx
 .Ruserdata
 *.log
 *.tex
+*.aux
 rsconnect/
 
 # OS
